@@ -1,5 +1,7 @@
 # Dosya Java SDK
 
+dosya.dev is cloud storage for photographers, video editors and small teams who work with large files, with no download fees.
+
 [![Maven Central](https://img.shields.io/maven-central/v/dev.dosya/dosya-java)](https://central.sonatype.com/artifact/dev.dosya/dosya-java)
 [![Javadoc](https://javadoc.io/badge2/dev.dosya/dosya-java/javadoc.svg)](https://javadoc.io/doc/dev.dosya/dosya-java)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
