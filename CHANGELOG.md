@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Brings the SDK in line with the current dosya.dev API. Several 0.2.1 methods did not work against the API at all; they are fixed here, some with new signatures.
 
+### Security
+
+- **Redirects no longer carry the API key off the API's origin.** The JDK HTTP client replays `Authorization` to whatever host a redirect names, and downloads (`raw`, `stream`, archive entries) used a client that followed redirects. API calls now follow a redirect only to the same scheme, host and port as the base URL (GET and HEAD, at most 5), and refuse any other with a `DosyaApiException`.
+- **Presigned downloads never follow redirects** and only open `https` links, so a redirecting storage URL cannot make the client fetch another address and return it as the file.
+
 ### Breaking changes
 
 - **Java 11 is now required.** The SDK uses the JDK's `java.net.http` client: `HttpURLConnection` cannot send PATCH, which several endpoints need, and cannot time out a stalled response body. Stay on 0.2.x for Java 8.
