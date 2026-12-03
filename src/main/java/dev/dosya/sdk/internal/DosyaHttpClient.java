@@ -71,8 +71,14 @@ public final class DosyaHttpClient {
     private final DosyaInterceptor interceptor;
     private final Gson gson;
     private final Gson bodyGson;
-    private final HttpClient following;
-    private final HttpClient manual;
+    /**
+     * Never follows redirects itself. The JDK client replays every header,
+     * Authorization included, to whatever host a Location names, so redirects on
+     * API calls are followed by {@link #send} and only within the API's origin, and
+     * presigned fetches do not follow them at all.
+     */
+    private final HttpClient http;
+    private static final int MAX_REDIRECTS = 5;
     private final AtomicReference<String> bookmark = new AtomicReference<>();
 
     public DosyaHttpClient(DosyaClientOptions options) {
@@ -108,16 +114,12 @@ public final class DosyaHttpClient {
 
         HttpClient supplied = options.getHttpClient();
         if (supplied != null) {
-            this.following = supplied;
-            this.manual = supplied;
+            // A caller-built client keeps its own redirect setting; one set to follow
+            // brings back the cross-host replay this class otherwise prevents.
+            this.http = supplied;
         } else {
-            Duration connect = Duration.ofMillis(options.getConnectTimeout());
-            this.following = HttpClient.newBuilder()
-                    .connectTimeout(connect)
-                    .followRedirects(HttpClient.Redirect.NORMAL)
-                    .build();
-            this.manual = HttpClient.newBuilder()
-                    .connectTimeout(connect)
+            this.http = HttpClient.newBuilder()
+                    .connectTimeout(Duration.ofMillis(options.getConnectTimeout()))
                     .followRedirects(HttpClient.Redirect.NEVER)
                     .build();
         }
@@ -196,13 +198,19 @@ public final class DosyaHttpClient {
 
     /**
      * GETs an absolute URL outside the API (a presigned storage URL) without the
-     * Authorization header, bookmark or retries. Status is not checked.
+     * Authorization header, bookmark or retries. Status is not checked, and a
+     * redirect is returned as-is, never followed: a signed link answers with the
+     * bytes, and following one would fetch any address it names and return that
+     * as the file. Only https links are opened (http on loopback, for tests).
      */
     public HttpResponse<InputStream> fetchExternal(URI uri, @Nullable Map<String, String> headers) {
+        if (!isSignedLinkShape(uri)) {
+            throw new DosyaNetworkException("Refusing to open a download link that is not a plain https URL");
+        }
         java.net.http.HttpRequest.Builder b = java.net.http.HttpRequest.newBuilder(uri).GET();
         if (headers != null) headers.forEach(b::header);
         try {
-            return await(following.sendAsync(b.build(), HttpResponse.BodyHandlers.ofInputStream()), readTimeout);
+            return await(http.sendAsync(b.build(), HttpResponse.BodyHandlers.ofInputStream()), readTimeout);
         } catch (TimeoutException e) {
             throw new DosyaTimeoutException("GET " + uri.getHost() + " timed out after " + readTimeout + "ms", readTimeout, e);
         } catch (IOException e) {
@@ -269,7 +277,7 @@ public final class DosyaHttpClient {
         int attempts = policy == HttpRequest.Retry.NEVER ? 0 : maxRetries;
         boolean idempotent = policy == HttpRequest.Retry.ALWAYS || IDEMPOTENT.contains(method);
         long timeoutMs = req.getTimeoutMs() != null ? req.getTimeoutMs() : readTimeout;
-        HttpClient client = req.isManualRedirect() ? manual : following;
+        int redirects = 0;
 
         for (int attempt = 0; ; attempt++) {
             boolean canRetry = attempt < attempts;
@@ -280,7 +288,7 @@ public final class DosyaHttpClient {
 
             HttpResponse<T> response;
             try {
-                response = await(client.sendAsync(built, handler), timeoutMs);
+                response = await(http.sendAsync(built, handler), timeoutMs);
             } catch (TimeoutException e) {
                 if (canRetry && idempotent) {
                     debug("Timed out after " + timeoutMs + "ms, retrying");
@@ -321,11 +329,65 @@ public final class DosyaHttpClient {
                 }
             }
 
+            if (REDIRECTS.contains(status) && !req.isManualRedirect()) {
+                URI next = sameOriginRedirect(uri, method, response.headers());
+                discard(response.body());
+                if (next == null || ++redirects > MAX_REDIRECTS) {
+                    throw apiError(status, response.headers(), req,
+                            next == null
+                                    ? "Refused a redirect away from " + baseOrigin() + " (the API key is only sent there)"
+                                    : "Too many redirects",
+                            "", null);
+                }
+                uri = next;
+                attempt--; // a redirect is not a failed attempt
+                continue;
+            }
+
             if (status >= 400) {
                 throw errorFromBody(response, method, req.getPath());
             }
             return new Outcome<>(response);
         }
+    }
+
+    private static final Set<Integer> REDIRECTS = Set.of(301, 302, 303, 307, 308);
+
+    /**
+     * Where a redirect on an API call may go: a GET or HEAD to the same scheme,
+     * host and port as the API base. Anything else returns null and is refused.
+     */
+    private @Nullable URI sameOriginRedirect(URI from, String method, HttpHeaders headers) {
+        if (!"GET".equals(method) && !"HEAD".equals(method)) return null;
+        String location = headers.firstValue("Location").orElse(null);
+        if (location == null) return null;
+        URI next;
+        try {
+            next = from.resolve(location);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+        return origin(next).equals(baseOrigin()) && next.getRawUserInfo() == null ? next : null;
+    }
+
+    private String baseOrigin() {
+        return origin(URI.create(baseUrl));
+    }
+
+    private static String origin(URI u) {
+        String scheme = u.getScheme() == null ? "" : u.getScheme().toLowerCase(java.util.Locale.ROOT);
+        String host = u.getHost() == null ? "" : u.getHost().toLowerCase(java.util.Locale.ROOT);
+        int port = u.getPort() != -1 ? u.getPort() : "https".equals(scheme) ? 443 : "http".equals(scheme) ? 80 : -1;
+        return scheme + "://" + host + ":" + port;
+    }
+
+    private static boolean isSignedLinkShape(URI u) {
+        if (u.getRawUserInfo() != null || u.getHost() == null) return false;
+        String scheme = u.getScheme() == null ? "" : u.getScheme().toLowerCase(java.util.Locale.ROOT);
+        if ("https".equals(scheme)) return true;
+        String host = u.getHost().toLowerCase(java.util.Locale.ROOT);
+        return "http".equals(scheme)
+                && ("localhost".equals(host) || "127.0.0.1".equals(host) || "[::1]".equals(host) || "::1".equals(host));
     }
 
     /** Milliseconds before the next attempt, or null when this response must not be retried. */

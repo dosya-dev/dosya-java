@@ -690,4 +690,81 @@ class DosyaHttpClientTest {
         assertThat(recorded).isNotNull();
         assertThat(recorded.getHeader("X-Custom-Header")).isEqualTo("custom-value");
     }
+
+    // ---- Redirects (report 2026-12-04: the bearer must never leave the API's origin) ----
+
+    @Test
+    void crossOriginRedirectOnACredentialedRequestIsRefusedAndTheKeyStaysHome() throws Exception {
+        MockWebServer attacker = new MockWebServer();
+        attacker.start();
+        try {
+            server.enqueue(new MockResponse().setResponseCode(302)
+                    .setHeader("Location", attacker.url("/steal").toString()));
+            attacker.enqueue(new MockResponse().setResponseCode(200).setBody("attacker bytes"));
+
+            DosyaHttpClient client = new DosyaHttpClient(defaultTestOptions());
+            assertThatThrownBy(() -> client.requestRaw(HttpRequest.get("/api/files/f1/raw")))
+                    .isInstanceOf(DosyaApiException.class)
+                    .hasMessageContaining("redirect");
+            assertThat(attacker.getRequestCount()).isZero();
+        } finally {
+            attacker.shutdown();
+        }
+    }
+
+    @Test
+    void sameOriginRedirectOnAGetIsStillFollowed() throws Exception {
+        server.enqueue(new MockResponse().setResponseCode(308).setHeader("Location", "/api/files/f1/raw/"));
+        server.enqueue(new MockResponse().setResponseCode(200).setBody("file bytes"));
+
+        DosyaHttpClient client = new DosyaHttpClient(defaultTestOptions());
+        try (java.io.InputStream in = client.requestRaw(HttpRequest.get("/api/files/f1/raw")).body()) {
+            assertThat(new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8)).isEqualTo("file bytes");
+        }
+        server.takeRequest(1, TimeUnit.SECONDS);
+        RecordedRequest second = server.takeRequest(1, TimeUnit.SECONDS);
+        assertThat(second.getPath()).isEqualTo("/api/files/f1/raw/");
+        assertThat(second.getHeader("Authorization")).isEqualTo("Bearer dos_test_key_123");
+    }
+
+    @Test
+    void endlessSameOriginRedirectsStop() {
+        for (int i = 0; i < 10; i++) {
+            server.enqueue(new MockResponse().setResponseCode(302).setHeader("Location", "/loop"));
+        }
+        DosyaHttpClient client = new DosyaHttpClient(defaultTestOptions());
+        assertThatThrownBy(() -> client.requestRaw(HttpRequest.get("/loop")))
+                .isInstanceOf(DosyaApiException.class)
+                .hasMessageContaining("redirect");
+        assertThat(server.getRequestCount()).isLessThanOrEqualTo(6);
+    }
+
+    @Test
+    void externalFetchNeverFollowsARedirect() throws Exception {
+        MockWebServer elsewhere = new MockWebServer();
+        elsewhere.start();
+        try {
+            server.enqueue(new MockResponse().setResponseCode(302)
+                    .setHeader("Location", elsewhere.url("/metadata").toString()));
+            DosyaHttpClient client = new DosyaHttpClient(defaultTestOptions());
+            java.net.http.HttpResponse<java.io.InputStream> res =
+                    client.fetchExternal(server.url("/signed").uri(), null);
+            assertThat(res.statusCode()).isEqualTo(302);
+            res.body().close();
+            assertThat(elsewhere.getRequestCount()).isZero();
+        } finally {
+            elsewhere.shutdown();
+        }
+    }
+
+    @Test
+    void externalFetchRefusesAPlainHttpLinkOffLoopback() {
+        DosyaHttpClient client = new DosyaHttpClient(defaultTestOptions());
+        for (String url : new String[] {"http://storage.example/x", "file:///etc/passwd", "https://u:p@storage.example/x"}) {
+            assertThatThrownBy(() -> client.fetchExternal(java.net.URI.create(url), null))
+                    .as(url)
+                    .isInstanceOf(DosyaNetworkException.class)
+                    .hasMessageContaining("download link");
+        }
+    }
 }
