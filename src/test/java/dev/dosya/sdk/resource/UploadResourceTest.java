@@ -329,15 +329,18 @@ class UploadResourceTest extends ApiTestSupport {
     }
 
     @Test
-    void aRateLimitWithRetryAfterSkipsTheStatusCheck() {
+    void aRateLimitWithRetryAfterRepeatsThePutOnTheSameSession() {
+        // The 429 comes from middleware before any handler, so the session never saw the PUT:
+        // repeat it on the same session instead of opening (and stranding) a second one.
         router.route("POST /api/upload/init", singleInit("upl_1", 5), singleInit("upl_2", 5));
-        router.route("PUT /api/upload/upl_1", fail(429, "Too many requests").setHeader("Retry-After", "0"));
+        router.route("PUT /api/upload/upl_1", fail(429, "Too many requests").setHeader("Retry-After", "0"), fileOk(""));
         router.route("PUT /api/upload/upl_2", fileOk(""));
 
-        retrying().file(UploadParams.fromBytes("ws_1", "a.txt", bytes(5)));
+        UploadResult result = retrying().file(UploadParams.fromBytes("ws_1", "a.txt", bytes(5)));
 
+        assertThat(result.getSessionId()).isEqualTo("upl_1");
         assertThat(router.keys()).containsExactly("POST /api/upload/init", "PUT /api/upload/upl_1",
-                "POST /api/upload/init", "PUT /api/upload/upl_2");
+                "PUT /api/upload/upl_1");
     }
 
     @Test
@@ -564,6 +567,24 @@ class UploadResourceTest extends ApiTestSupport {
         assertThat(parts.get(0)).containsExactly(1, 2, 3, 4);
         assertThat(parts.get(1)).containsExactly(5, 6, 7, 8);
         assertThat(parts.get(2)).containsExactly(9, 10);
+    }
+
+    @Test
+    void retriesAStreamsFirstPartOnlyAfterReadingTheSessionStatus() {
+        // Same race as byte and path sources: a retry of part 1 that arrives before the first
+        // attempt is recorded may create a second storage multipart upload.
+        router.route("POST /api/upload/init", multipartInit("upl_m", 8, 4));
+        int[] firstPart = {0};
+        router.handle("PUT /api/upload/upl_m/part/1", r -> firstPart[0]++ == 0 ? fail(502, "Bad gateway") : partOk(1));
+        router.handle("PUT /api/upload/upl_m/part/2", r -> partOk(2));
+        router.route("GET /api/upload/upl_m/status", statusReply("upl_m", "uploading", 8, 4, 2, "[1]", true, 4));
+        router.route("POST /api/upload/upl_m/complete", fileOk(""));
+
+        retrying().file(UploadParams.of("ws_1", "big.bin", UploadSource.ofStream(new ByteArrayInputStream(bytes(8)), 8)));
+
+        // The status showed part 1 stored, so it is not sent again.
+        assertThat(router.keys()).containsExactly("POST /api/upload/init", "PUT /api/upload/upl_m/part/1",
+                "GET /api/upload/upl_m/status", "PUT /api/upload/upl_m/part/2", "POST /api/upload/upl_m/complete");
     }
 
     @Test

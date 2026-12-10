@@ -36,6 +36,9 @@ Official Java SDK for [dosya.dev](https://dosya.dev) - file storage, resumable u
 
 ## Installation
 
+> **0.3.0 is not on Maven Central yet.** Until it is released, Maven Central serves 0.2.x (Java 8, the old API surface).
+> To use 0.3.0 now, build it from this repository with `./mvnw install -Dgpg.skip` and depend on it locally.
+
 ### Maven
 
 ```xml
@@ -167,10 +170,22 @@ long written = client.download().downloadTo(fileId, Paths.get("out.bin"));
 try (InputStream part = client.download().downloadStream(fileId, new DownloadOptions().range(0, 1023))) {
     // ...
 }
+Path zipFile = Paths.get("folder.zip");
 try (InputStream zip = client.download().archive(null, Arrays.asList(folderId)).body()) {
-    // streamed zip of a whole folder
+    Files.copy(zip, zipFile, StandardCopyOption.REPLACE_EXISTING); // streamed zip of a whole folder
+}
+try (ZipFile archive = new ZipFile(zipFile.toFile())) {
+    // read entries here
 }
 ```
+
+Archives are streamed with deflated entries, so both `java.util.zip.ZipFile` and `ZipInputStream` read them.
+Archives made by older dosya.dev servers used stored entries with data descriptors, which `ZipInputStream`
+rejects ("only DEFLATED entries can have EXT descriptor"); saving to a file and using `ZipFile` reads either.
+
+Whole-file downloads (`downloadBytes`, `downloadTo`, `downloadStream` without a range) fail with a
+`DosyaException` when the bytes received differ from the size the API announced, and a body that stops
+sending for `readTimeout` fails with `DosyaTimeoutException` instead of blocking.
 
 Password-locked (`FULL_LOCK`) items need an unlock token first:
 
@@ -296,7 +311,8 @@ Add any SLF4J binding to your classpath (Logback, Log4j2, etc.) and the SDK will
 </dependency>
 ```
 
-SLF4J is an optional dependency - if no binding is present, logging is silently disabled.
+SLF4J is an optional dependency: without `slf4j-api` on the classpath, or without a binding, logging is silently disabled.
+Credential-like query values in logged URLs (such as the unlock token `ut`) are replaced with `***`; the API key is never logged.
 
 ### Debug callback
 

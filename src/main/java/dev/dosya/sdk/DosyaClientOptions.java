@@ -61,14 +61,34 @@ public final class DosyaClientOptions {
      */
     public DosyaClientOptions baseUrl(@NotNull String baseUrl) {
         if (baseUrl == null) throw new IllegalArgumentException("Base URL is required");
-        String lower = baseUrl.toLowerCase(java.util.Locale.ROOT);
-        boolean loopback = lower.startsWith("http://localhost") || lower.startsWith("http://127.0.0.1")
-                || lower.startsWith("http://[::1]");
-        if (!lower.startsWith("https://") && !loopback) {
+        java.net.URI uri;
+        try {
+            uri = new java.net.URI(baseUrl);
+        } catch (java.net.URISyntaxException e) {
+            throw new IllegalArgumentException("Base URL is not a valid URL: " + baseUrl, e);
+        }
+        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(java.util.Locale.ROOT);
+        if (uri.getHost() == null || uri.getHost().isEmpty()) {
+            throw new IllegalArgumentException("Base URL has no host: " + baseUrl);
+        }
+        // `http://localhost@example.com` would send the key to example.com.
+        if (uri.getRawUserInfo() != null) {
+            throw new IllegalArgumentException("Base URL must not contain user info: " + baseUrl);
+        }
+        if (!"https".equals(scheme) && !("http".equals(scheme) && isLoopbackHost(uri.getHost()))) {
             throw new IllegalArgumentException("Base URL must use HTTPS: " + baseUrl);
         }
         this.baseUrl = baseUrl;
         return this;
+    }
+
+    /**
+     * The exact host names plain HTTP is allowed for. Compared on the parsed host, so
+     * {@code localhost.example.com} or {@code 127.0.0.1.example.com} do not qualify.
+     */
+    private static boolean isLoopbackHost(String host) {
+        String h = host.toLowerCase(java.util.Locale.ROOT);
+        return "localhost".equals(h) || "127.0.0.1".equals(h) || "[::1]".equals(h) || "::1".equals(h);
     }
 
     /**

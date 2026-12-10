@@ -3,14 +3,17 @@ package dev.dosya.sdk.resource;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import dev.dosya.sdk.exception.DosyaException;
+import dev.dosya.sdk.exception.DosyaTimeoutException;
 import dev.dosya.sdk.internal.DosyaHttpClient;
 import dev.dosya.sdk.internal.HttpRequest;
+import dev.dosya.sdk.internal.IdleTimeoutInputStream;
 import dev.dosya.sdk.model.ArchiveListing;
 import dev.dosya.sdk.model.DownloadLink;
 import dev.dosya.sdk.model.DownloadOptions;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
@@ -122,7 +125,7 @@ public final class DownloadResource {
         try (InputStream in = downloadStream(fileId, options)) {
             return in.readAllBytes();
         } catch (IOException e) {
-            throw new DosyaException("Download failed: " + e.getMessage(), e);
+            throw failure("Download failed: ", e);
         }
     }
 
@@ -141,10 +144,15 @@ public final class DownloadResource {
      * Streams the file from storage through its presigned URL. Reads {@code version},
      * {@code unlockToken} and {@code range}. The caller closes the stream.
      *
+     * <p>Without a range, a read fails with an {@link IOException} when the stream ends short
+     * of (or runs past) the size the API announced, and with
+     * {@link IdleTimeoutInputStream.BodyTimeoutException} when no byte arrives for the client's
+     * {@code readTimeout}.
+     *
      * @since 0.3.0
      */
     public @NotNull InputStream downloadStream(@NotNull String fileId, @NotNull DownloadOptions options) {
-        return fetchPresigned(fileId, options).body();
+        return fetchPresigned(fileId, options);
     }
 
     /** @deprecated use {@link #downloadStream(String, DownloadOptions)}. */
@@ -188,7 +196,7 @@ public final class DownloadResource {
             tmp = null;
             return written;
         } catch (IOException e) {
-            throw new DosyaException("Download to " + target + " failed: " + e.getMessage(), e);
+            throw failure("Download to " + target + " failed: ", e);
         } finally {
             if (tmp != null) {
                 try {
@@ -332,7 +340,7 @@ public final class DownloadResource {
 
     // ── Private ──
 
-    private HttpResponse<InputStream> fetchPresigned(String fileId, DownloadOptions options) {
+    private InputStream fetchPresigned(String fileId, DownloadOptions options) {
         String range = options.rangeHeader();
         DownloadLink link = getUrl(fileId, new DownloadOptions()
                 .version(options.getVersion())
@@ -344,7 +352,69 @@ public final class DownloadResource {
         if (status < 200 || status >= 300) {
             throw http.errorFrom(res, "GET", "/api/files/" + seg(fileId) + "/download-url");
         }
-        return res;
+        // A whole-file read must deliver exactly the size the API announced; a storage answer
+        // that ends early without Content-Length would otherwise pass as the complete file.
+        return range == null && link.getSize() > 0 ? new ExactLength(res.body(), link.getSize()) : res.body();
+    }
+
+    private static DosyaException failure(String prefix, IOException e) {
+        if (e instanceof IdleTimeoutInputStream.BodyTimeoutException) {
+            long ms = ((IdleTimeoutInputStream.BodyTimeoutException) e).getTimeoutMs();
+            return new DosyaTimeoutException(prefix + e.getMessage(), ms, e);
+        }
+        return new DosyaException(prefix + e.getMessage(), e);
+    }
+
+    /** Fails the read that would end the stream at any length other than {@code expected}. */
+    private static final class ExactLength extends FilterInputStream {
+        private final long expected;
+        private long count;
+
+        ExactLength(InputStream in, long expected) {
+            super(in);
+            this.expected = expected;
+        }
+
+        @Override
+        public int read() throws IOException {
+            int b = super.read();
+            if (b == -1) checkEnd();
+            else advance(1);
+            return b;
+        }
+
+        @Override
+        public int read(byte[] buf, int off, int len) throws IOException {
+            int n = super.read(buf, off, len);
+            if (n == -1) checkEnd();
+            else advance(n);
+            return n;
+        }
+
+        @Override
+        public long skip(long n) throws IOException {
+            long skipped = super.skip(n);
+            advance(skipped);
+            return skipped;
+        }
+
+        @Override
+        public boolean markSupported() {
+            return false;
+        }
+
+        private void advance(long n) throws IOException {
+            count += n;
+            if (count > expected) {
+                throw new IOException("Received more than the " + expected + " bytes announced for this file");
+            }
+        }
+
+        private void checkEnd() throws IOException {
+            if (count != expected) {
+                throw new IOException("Download ended after " + count + " of " + expected + " bytes");
+            }
+        }
     }
 
     private static int clampTtl(@Nullable Integer ttl) {

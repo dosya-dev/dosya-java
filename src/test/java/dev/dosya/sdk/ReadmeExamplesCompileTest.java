@@ -101,8 +101,12 @@ class ReadmeExamplesCompileTest {
         try (InputStream part = client.download().downloadStream(fileId, new DownloadOptions().range(0, 1023))) {
             part.readAllBytes();
         }
+        Path zipFile = Paths.get("folder.zip");
         try (InputStream zip = client.download().archive(null, Arrays.asList(folderId)).body()) {
-            zip.transferTo(java.io.OutputStream.nullOutputStream());
+            java.nio.file.Files.copy(zip, zipFile, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
+        try (java.util.zip.ZipFile archive = new java.util.zip.ZipFile(zipFile.toFile())) {
+            archive.size();
         }
 
         UnlockGrant grant = client.files().unlock(fileId, "secret");

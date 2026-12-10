@@ -17,7 +17,8 @@ public interface DosyaInterceptor {
      * Called before each HTTP request is sent.
      *
      * @param method the HTTP method (GET, POST, PUT, DELETE)
-     * @param url    the full request URL including query parameters
+     * @param url    the full request URL including query parameters, with credential-like
+     *               values such as the unlock token ({@code ut}) replaced by {@code ***}
      */
     void beforeRequest(String method, String url);
 
@@ -25,7 +26,8 @@ public interface DosyaInterceptor {
      * Called after each HTTP response is received.
      *
      * @param method     the HTTP method (GET, POST, PUT, DELETE)
-     * @param url        the full request URL including query parameters
+     * @param url        the full request URL including query parameters, with credential-like
+     *                   values such as the unlock token ({@code ut}) replaced by {@code ***}
      * @param statusCode the HTTP response status code
      * @param requestId  the server-returned request ID from the {@code X-Request-Id} header, or null
      * @param durationMs the request duration in milliseconds

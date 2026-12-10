@@ -555,12 +555,15 @@ public final class UploadResource {
                 // A dropped connection, a timeout or an edge 5xx may hide a commit that happened
                 // (or is still happening). Re-sending would store the bytes again as a new
                 // version, so learn the session's outcome first.
-                UploadStatusResponse settled = isPreHandlerRefusal(err) ? null : settleBeforeRetry(sessionId, err, false);
+                // A rate-limit 429 with Retry-After is issued before any handler runs: the session
+                // never saw the PUT and is still `pending`, so the same session takes it again.
+                boolean preHandler = isPreHandlerRefusal(err);
+                UploadStatusResponse settled = preHandler ? null : settleBeforeRetry(sessionId, err, false);
 
                 http.sleep(delay);
                 // A session still `pending` never saw the PUT, so it can take it again. Once a PUT
                 // has started the server marks the session failed, which answers 409: open a new one.
-                if (settled == null || !"pending".equals(settled.getStatus())) {
+                if (!preHandler && !"pending".equals(settled.getStatus())) {
                     emit(onProgress, progress(0, size, "initializing", null, null));
                     session = init(initParams);
                 }
@@ -629,13 +632,24 @@ public final class UploadResource {
             emitUploading.run();
         }
 
-        PartSender send = (n, bytes) -> {
-            sendPartWithRetry(sessionId, n, bytes);
+        java.util.function.IntConsumer markStored = n -> {
             synchronized (lock) {
                 if (job.uploaded.add(n)) bytesDone[0] += job.partLength(n);
                 emitUploading.run();
             }
         };
+        PartSender send = (n, bytes) -> {
+            sendPartWithRetry(sessionId, n, bytes);
+            markStored.accept(n);
+        };
+        // The first part creates the storage multipart upload and fixes the object key.
+        // Parts racing it each create their own, and the losers' etags make the session
+        // impossible to complete - so a session with no parts yet sends its first part alone,
+        // through firstPartWithRetry, whatever the source.
+        boolean freshSession;
+        synchronized (lock) {
+            freshSession = job.uploaded.isEmpty();
+        }
 
         List<Integer> missing = new ArrayList<>();
         synchronized (lock) {
@@ -655,7 +669,14 @@ public final class UploadResource {
                 synchronized (lock) {
                     stored = job.uploaded.contains(n);
                 }
-                if (!stored) send.send(n, chunk);
+                if (stored) continue;
+                if (freshSession) {
+                    firstPartWithRetry(sessionId, n, chunk);
+                    markStored.accept(n);
+                    freshSession = false;
+                } else {
+                    send.send(n, chunk);
+                }
             }
             try {
                 if (job.source.exceedsDeclaredSize()) {
@@ -666,17 +687,11 @@ public final class UploadResource {
             }
         } else {
             List<Integer> queue = missing;
-            // The first part creates the storage multipart upload and fixes the object key.
-            // Parts racing it each create their own, and the losers' etags make the session
-            // impossible to complete - so a session with no parts yet gets its first part alone.
-            if (job.uploaded.isEmpty() && !queue.isEmpty()) {
+            if (freshSession && !queue.isEmpty()) {
                 int firstPart = queue.get(0);
                 byte[] firstBytes = readPart(job, firstPart);
                 firstPartWithRetry(sessionId, firstPart, firstBytes);
-                synchronized (lock) {
-                    if (job.uploaded.add(firstPart)) bytesDone[0] += job.partLength(firstPart);
-                    emitUploading.run();
-                }
+                markStored.accept(firstPart);
                 queue = queue.subList(1, queue.size());
             }
             runPool("dosya-upload-part", new ArrayList<>(queue), job.concurrency, n -> {

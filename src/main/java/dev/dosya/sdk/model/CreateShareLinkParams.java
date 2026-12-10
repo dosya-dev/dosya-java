@@ -30,15 +30,43 @@ public final class CreateShareLinkParams {
     public CreateShareLinkParams expiresInDays(int expiresInDays) { this.expiresInDays = expiresInDays; return this; }
     /** Unix seconds; wins over {@link #expiresInDays(int)}. @since 0.3.0 */
     public CreateShareLinkParams expiresAt(long expiresAt) { this.expiresAt = expiresAt; return this; }
-    /** At least 8 characters. Required for full_lock or when the workspace forces share passwords. */
-    public CreateShareLinkParams password(String password) { this.password = password; return this; }
-    /** @since 0.3.0 */
-    public CreateShareLinkParams lockMode(LockMode lockMode) { this.lockMode = lockMode; return this; }
-    /** @deprecated use {@link #lockMode(LockMode)}. */
+    /**
+     * At least 8 characters. Required for full_lock or when the workspace forces share passwords.
+     * To create a link without a password, do not call this method.
+     *
+     * @throws IllegalArgumentException for a null or empty password, which would otherwise be
+     *         left out of the request and create the link without the protection asked for
+     */
+    public CreateShareLinkParams password(String password) {
+        if (password == null || password.isEmpty()) {
+            throw new IllegalArgumentException("password must not be null or empty; leave it unset for a link without a password");
+        }
+        this.password = password;
+        return this;
+    }
+    /**
+     * @throws IllegalArgumentException for null; leave it unset for the default
+     * @since 0.3.0
+     */
+    public CreateShareLinkParams lockMode(LockMode lockMode) {
+        if (lockMode == null) throw new IllegalArgumentException("lockMode must not be null; leave it unset for the default");
+        this.lockMode = lockMode;
+        return this;
+    }
+    /**
+     * @throws IllegalArgumentException for a value that is not {@code none}, {@code view_only}
+     *         or {@code full_lock}, so a typo never creates an unprotected link
+     * @deprecated use {@link #lockMode(LockMode)}.
+     */
     @Deprecated
     public CreateShareLinkParams lockMode(String lockMode) {
-        for (LockMode m : LockMode.values()) if (m.value().equals(lockMode)) this.lockMode = m;
-        return this;
+        for (LockMode m : LockMode.values()) {
+            if (m.value().equals(lockMode)) {
+                this.lockMode = m;
+                return this;
+            }
+        }
+        throw new IllegalArgumentException("Unknown lock mode \"" + lockMode + "\"; expected none, view_only or full_lock");
     }
     /** {@code RESTRICTED} requires {@link #recipientEmails(List)}. @since 0.3.0 */
     public CreateShareLinkParams accessMode(ShareAccessMode accessMode) { this.accessMode = accessMode; return this; }

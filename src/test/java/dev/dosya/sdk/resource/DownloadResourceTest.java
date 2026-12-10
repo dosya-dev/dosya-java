@@ -2,6 +2,9 @@ package dev.dosya.sdk.resource;
 
 import com.google.gson.JsonParser;
 import dev.dosya.sdk.exception.DosyaApiException;
+import dev.dosya.sdk.exception.DosyaException;
+import dev.dosya.sdk.exception.DosyaTimeoutException;
+import dev.dosya.sdk.internal.DosyaHttpClient;
 import dev.dosya.sdk.model.ArchiveListing;
 import dev.dosya.sdk.model.DownloadLink;
 import dev.dosya.sdk.model.DownloadOptions;
@@ -39,8 +42,12 @@ class DownloadResourceTest extends ApiTestSupport {
 
     /** The bare (un-enveloped) JSON that download-url answers. */
     private MockResponse link() {
+        return link(5);
+    }
+
+    private MockResponse link(long size) {
         return new MockResponse().setResponseCode(200).setHeader("Content-Type", "application/json")
-                .setBody("{\"url\":\"" + storageUrl() + "\",\"size\":5,\"name\":\"a.txt\",\"region\":\"apac\"}");
+                .setBody("{\"url\":\"" + storageUrl() + "\",\"size\":" + size + ",\"name\":\"a.txt\",\"region\":\"apac\"}");
     }
 
     private static MockResponse bytes(int status, byte... data) {
@@ -115,8 +122,63 @@ class DownloadResourceTest extends ApiTestSupport {
     }
 
     @Test
+    void downloadToRefusesABodyShorterThanTheAnnouncedSize() throws Exception {
+        // Complete as far as HTTP goes (chunked, no Content-Length), but 3 of 5 bytes.
+        Path target = tmp.resolve("out.bin");
+        Files.write(target, new byte[] {9});
+        enqueue(link(5), new MockResponse().setResponseCode(200).setChunkedBody(new Buffer().write(new byte[] {1, 2, 3}), 2));
+
+        Throwable e = catchThrowable(() -> download().downloadTo("f1", target));
+
+        assertThat(e).isInstanceOf(DosyaException.class).hasMessageContaining("3 of 5 bytes");
+        assertThat(Files.readAllBytes(target)).containsExactly(9);
+        try (java.util.stream.Stream<Path> files = Files.list(tmp)) {
+            assertThat(files).containsExactly(target);
+        }
+    }
+
+    @Test
+    void downloadBytesRefusesABodyLongerThanTheAnnouncedSize() {
+        enqueue(link(2), new MockResponse().setResponseCode(200).setChunkedBody(new Buffer().write(new byte[] {1, 2, 3}), 2));
+
+        assertThat(catchThrowable(() -> download().downloadBytes("f1")))
+                .isInstanceOf(DosyaException.class).hasMessageContaining("more than the 2 bytes");
+    }
+
+    @Test
+    void aBodyThatStallsAfterTheHeadersTimesOut() {
+        // Headers and 10 of 1000 bytes, then nothing: the read must not block past readTimeout.
+        DownloadResource stalled = new DownloadResource(new DosyaHttpClient(options().maxRetries(0).readTimeout(300)));
+        enqueue(link(1000), new MockResponse().setResponseCode(200)
+                .setBody(new Buffer().write(new byte[1000])).throttleBody(10, 2, java.util.concurrent.TimeUnit.SECONDS));
+        enqueue(link(1000), new MockResponse().setResponseCode(200)
+                .setBody(new Buffer().write(new byte[1000])).throttleBody(10, 2, java.util.concurrent.TimeUnit.SECONDS));
+        Path target = tmp.resolve("stall.bin");
+
+        long start = System.nanoTime();
+        Throwable bytesErr = catchThrowable(() -> stalled.downloadBytes("f1"));
+        Throwable toErr = catchThrowable(() -> stalled.downloadTo("f1", target));
+        long ms = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+
+        assertThat(bytesErr).isInstanceOf(DosyaTimeoutException.class);
+        assertThat(toErr).isInstanceOf(DosyaTimeoutException.class);
+        assertThat(((DosyaTimeoutException) toErr).getTimeoutMs()).isEqualTo(300);
+        assertThat(ms).isLessThan(10_000);
+        assertThat(target).doesNotExist();
+    }
+
+    @Test
+    void aSlowButSteadyBodyIsNotCutOff() throws Exception {
+        DownloadResource slow = new DownloadResource(new DosyaHttpClient(options().maxRetries(0).readTimeout(400)));
+        enqueue(link(6), bytes(200, (byte) 1, (byte) 2, (byte) 3, (byte) 4, (byte) 5, (byte) 6)
+                .throttleBody(1, 150, java.util.concurrent.TimeUnit.MILLISECONDS));
+
+        assertThat(slow.downloadBytes("f1")).containsExactly(1, 2, 3, 4, 5, 6);
+    }
+
+    @Test
     void downloadStreamAndDownloadToWork() throws Exception {
-        enqueue(link(), bytes(206, (byte) 2, (byte) 3), link(), bytes(200, (byte) 1, (byte) 2, (byte) 3));
+        enqueue(link(), bytes(206, (byte) 2, (byte) 3), link(3), bytes(200, (byte) 1, (byte) 2, (byte) 3));
 
         try (InputStream in = download().downloadStream("f1", new DownloadOptions().range(1))) {
             assertThat(in.readAllBytes()).containsExactly(2, 3);

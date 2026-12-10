@@ -13,6 +13,9 @@ Brings the SDK in line with the current dosya.dev API. Several 0.2.1 methods did
 
 - **Redirects no longer carry the API key off the API's origin.** The JDK HTTP client replays `Authorization` to whatever host a redirect names, and downloads (`raw`, `stream`, archive entries) used a client that followed redirects. API calls now follow a redirect only to the same scheme, host and port as the base URL (GET and HEAD, at most 5), and refuse any other with a `DosyaApiException`.
 - **Presigned downloads never follow redirects** and only open `https` links, so a redirecting storage URL cannot make the client fetch another address and return it as the file.
+- **Plain-HTTP base URLs are allowed only for an exact loopback host** (`localhost`, `127.0.0.1`, `[::1]`). The check compared a string prefix, so `http://localhost.example.com` or `http://localhost@example.com` passed and would have sent the API key unencrypted to another host. Base URLs with user info are now refused.
+- **Share-link protection can no longer be dropped silently.** `CreateShareLinkParams.lockMode(String)` (deprecated) throws `IllegalArgumentException` for a value other than `none`, `view_only` or `full_lock` instead of ignoring it, and `password(null)` / `password("")` throw instead of creating a link without a password.
+- **Unlock tokens stay out of logs.** SLF4J lines, the debug callback and `DosyaInterceptor` receive URLs with `ut` and other credential-like query values replaced by `***`.
 
 ### Breaking changes
 
@@ -39,6 +42,11 @@ Brings the SDK in line with the current dosya.dev API. Several 0.2.1 methods did
 - `UploadParams.fromFile` and `fromStream` no longer read the whole file into memory; parts are read on demand.
 - A failed single-request upload is retried on a fresh session, and only after the server confirms the first attempt did not store the file. `complete` is not repeated while an earlier attempt may still be finishing.
 - A JSON response whose body stalls after the headers now times out (`DosyaTimeoutException`).
+- A download body that stalls after the headers (`downloadBytes`, `downloadTo`, `downloadStream`, `raw`, `thumbnail`, `archive`, `archiveEntry`) now fails with `DosyaTimeoutException` once no byte arrives for `readTimeout`, instead of blocking indefinitely. Slow but steady downloads are not affected.
+- Whole-file downloads check the received length against the size the API announced, so a storage answer that ends early without `Content-Length` is no longer stored as complete.
+- `new DosyaClient(...)` no longer fails with `NoClassDefFoundError` when `slf4j-api` is not on the classpath; logging is then disabled.
+- Stream uploads (`UploadSource.ofStream`) send their first part through the same status-checked retry as byte and file sources, so a retried first part cannot create a second storage upload.
+- A single-request upload refused with `429` and `Retry-After` is repeated on the same session instead of opening a second one; the refusal comes before the server touches the session.
 - `files().list()` trash and hidden filters were ignored.
 - Workspace settings with digits in their names (`require_2fa`) were sent and read under the wrong key.
 - Flags the API returns as `0/1` deserialize into `boolean` fields.

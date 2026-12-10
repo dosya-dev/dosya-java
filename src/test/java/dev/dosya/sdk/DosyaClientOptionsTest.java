@@ -182,6 +182,38 @@ class DosyaClientOptionsTest {
     }
 
     @Test
+    void baseUrlAllowsPlainHttpOnlyForAnExactLoopbackHost() {
+        DosyaClientOptions options = new DosyaClientOptions("dos_key");
+        for (String ok : new String[] {"http://localhost", "http://localhost:8787", "http://127.0.0.1:9000/",
+                "http://[::1]:8080", "HTTP://LOCALHOST"}) {
+            assertThat(options.baseUrl(ok).getBaseUrl()).isEqualTo(ok);
+        }
+        // Prefix look-alikes resolve to other hosts and would carry the key in cleartext.
+        for (String bad : new String[] {"http://localhost.example.com", "http://127.0.0.1.example.com",
+                "http://localhostevil.com", "http://[::1].example.com"}) {
+            assertThatThrownBy(() -> options.baseUrl(bad)).as(bad).isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
+    void baseUrlRejectsUserInfo() {
+        DosyaClientOptions options = new DosyaClientOptions("dos_key");
+        assertThatThrownBy(() -> options.baseUrl("http://localhost@example.com"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("user info");
+        assertThatThrownBy(() -> options.baseUrl("https://user:pw@api.dosya.dev"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("user info");
+    }
+
+    @Test
+    void baseUrlRejectsAUrlWithoutAHost() {
+        DosyaClientOptions options = new DosyaClientOptions("dos_key");
+        assertThatThrownBy(() -> options.baseUrl("https://")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> options.baseUrl("https:///api")).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void baseUrlAcceptsHttpsCaseInsensitive() {
         DosyaClientOptions options = new DosyaClientOptions("dos_key")
                 .baseUrl("HTTPS://dosya.dev");

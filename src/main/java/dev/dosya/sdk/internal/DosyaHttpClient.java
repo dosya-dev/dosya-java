@@ -13,8 +13,6 @@ import dev.dosya.sdk.exception.DosyaNetworkException;
 import dev.dosya.sdk.exception.DosyaTimeoutException;
 import dev.dosya.sdk.model.RateLimitInfo;
 import org.jetbrains.annotations.Nullable;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -51,7 +49,7 @@ import java.util.regex.Pattern;
  */
 public final class DosyaHttpClient {
 
-    private static final Logger logger = LoggerFactory.getLogger(DosyaHttpClient.class);
+    private static final SdkLog logger = SdkLog.forClass(DosyaHttpClient.class);
 
     private static final String BOOKMARK_HEADER = "X-D1-Bookmark";
     private static final Set<String> IDEMPOTENT = new HashSet<>(Arrays.asList("GET", "HEAD", "PUT", "DELETE"));
@@ -193,7 +191,7 @@ public final class DosyaHttpClient {
      * The caller must close the returned stream.
      */
     public HttpResponse<InputStream> requestRaw(HttpRequest req) {
-        return send(req, HttpResponse.BodyHandlers.ofInputStream()).response;
+        return withIdleTimeout(send(req, HttpResponse.BodyHandlers.ofInputStream()).response);
     }
 
     /**
@@ -210,12 +208,33 @@ public final class DosyaHttpClient {
         java.net.http.HttpRequest.Builder b = java.net.http.HttpRequest.newBuilder(uri).GET();
         if (headers != null) headers.forEach(b::header);
         try {
-            return await(http.sendAsync(b.build(), HttpResponse.BodyHandlers.ofInputStream()), readTimeout);
+            return withIdleTimeout(await(http.sendAsync(b.build(), HttpResponse.BodyHandlers.ofInputStream()), readTimeout));
         } catch (TimeoutException e) {
             throw new DosyaTimeoutException("GET " + uri.getHost() + " timed out after " + readTimeout + "ms", readTimeout, e);
         } catch (IOException e) {
             throw new DosyaNetworkException("GET " + uri.getHost() + " failed: " + e.getMessage(), e);
         }
+    }
+
+    /**
+     * The same response with a body that fails once no byte arrives for {@code readTimeout}
+     * while a read waits. The attempt timeout ends with the headers, and a body that stalls
+     * after them would otherwise block its reader forever.
+     */
+    private HttpResponse<InputStream> withIdleTimeout(HttpResponse<InputStream> response) {
+        InputStream body = response.body();
+        InputStream wrapped = IdleTimeoutInputStream.wrap(body, readTimeout);
+        if (wrapped == body) return response;
+        return new HttpResponse<InputStream>() {
+            @Override public int statusCode() { return response.statusCode(); }
+            @Override public java.net.http.HttpRequest request() { return response.request(); }
+            @Override public java.util.Optional<HttpResponse<InputStream>> previousResponse() { return response.previousResponse(); }
+            @Override public HttpHeaders headers() { return response.headers(); }
+            @Override public InputStream body() { return wrapped; }
+            @Override public java.util.Optional<javax.net.ssl.SSLSession> sslSession() { return response.sslSession(); }
+            @Override public URI uri() { return response.uri(); }
+            @Override public HttpClient.Version version() { return response.version(); }
+        };
     }
 
     /** Reads an error body from a raw response into an exception for that status. */
@@ -272,6 +291,9 @@ public final class DosyaHttpClient {
     private <T> Outcome<T> send(HttpRequest req, HttpResponse.BodyHandler<T> handler) {
         String url = buildUrl(req.getPath(), req.getQuery());
         URI uri = URI.create(url);
+        // Logs, the debug callback and the interceptor see the URL with grants such as the
+        // unlock token (`ut`) masked; the request itself uses the real one.
+        String logUrl = SdkLog.redact(url);
         String method = req.getMethod();
         HttpRequest.Retry policy = req.getRetry();
         int attempts = policy == HttpRequest.Retry.NEVER ? 0 : maxRetries;
@@ -282,8 +304,8 @@ public final class DosyaHttpClient {
         for (int attempt = 0; ; attempt++) {
             boolean canRetry = attempt < attempts;
             java.net.http.HttpRequest built = build(req, uri, timeoutMs);
-            debug(method + " " + url + " (attempt " + (attempt + 1) + "/" + (attempts + 1) + ")");
-            if (interceptor != null) interceptor.beforeRequest(method, url);
+            debug(method + " " + logUrl + " (attempt " + (attempt + 1) + "/" + (attempts + 1) + ")");
+            if (interceptor != null) interceptor.beforeRequest(method, logUrl);
             long start = System.currentTimeMillis();
 
             HttpResponse<T> response;
@@ -299,7 +321,7 @@ public final class DosyaHttpClient {
             } catch (IOException e) {
                 if (canRetry && idempotent) {
                     long delay = backoff(attempt);
-                    logger.warn("Request error on {} {}: {}, retrying in {}ms", method, url, e.getMessage(), delay);
+                    logger.warn("Request error on {} {}: {}, retrying in {}ms", method, logUrl, e.getMessage(), delay);
                     debug("Request error: " + e.getMessage() + ", retrying in " + delay + "ms");
                     sleep(delay);
                     continue;
@@ -311,9 +333,9 @@ public final class DosyaHttpClient {
             int status = response.statusCode();
             String requestId = response.headers().firstValue("X-Request-Id").orElse(null);
             long durationMs = System.currentTimeMillis() - start;
-            logger.debug("{} {} -> {} ({}ms)", method, url, status, durationMs);
-            debug(method + " " + url + " -> " + status);
-            if (interceptor != null) interceptor.afterResponse(method, url, status, requestId, durationMs);
+            logger.debug("{} {} -> {} ({}ms)", method, logUrl, status, durationMs);
+            debug(method + " " + logUrl + " -> " + status);
+            if (interceptor != null) interceptor.afterResponse(method, logUrl, status, requestId, durationMs);
             trackBookmark(response.headers());
             extractRateLimit(response.headers());
 
@@ -321,7 +343,7 @@ public final class DosyaHttpClient {
                 Long retryAfter = parseRetryAfter(response.headers().firstValue("Retry-After").orElse(null));
                 Long delay = retryDelay(status, retryAfter, idempotent, attempt);
                 if (canRetry && delay != null) {
-                    logger.warn("HTTP {} on {} {}, retrying in {}ms", status, method, url, delay);
+                    logger.warn("HTTP {} on {} {}, retrying in {}ms", status, method, logUrl, delay);
                     debug("HTTP " + status + ", retrying in " + delay + "ms");
                     discard(response.body());
                     sleep(delay);
