@@ -36,9 +36,6 @@ Official Java SDK for [dosya.dev](https://dosya.dev) - file storage, resumable u
 
 ## Installation
 
-> **0.3.0 is not on Maven Central yet.** Until it is released, Maven Central serves 0.2.x (Java 8, the old API surface).
-> To use 0.3.0 now, build it from this repository with `./mvnw install -Dgpg.skip` and depend on it locally.
-
 ### Maven
 
 ```xml
