@@ -78,6 +78,16 @@ class ReadmeExamplesCompileTest {
 
         client.upload().resume(sessionId, UploadSource.ofPath(Paths.get("clip.mp4")));
 
+        try {
+            client.upload().file(UploadParams.fromPath(workspaceId, Paths.get("clip.mp4")));
+        } catch (DosyaUploadException e) {
+            if (e.isResumable()) {
+                client.upload().resume(e.getSessionId(), UploadSource.ofPath(Paths.get("clip.mp4")));
+            } else {
+                client.upload().file(UploadParams.fromPath(workspaceId, Paths.get("clip.mp4")));
+            }
+        }
+
         List<UploadBatchFile> files = localFiles.stream()
                 .map(p -> {
                     try {
@@ -160,6 +170,7 @@ class ReadmeExamplesCompileTest {
             e.getCause();
         } catch (DosyaUploadException e) {
             e.getSessionId();
+            e.isResumable();
             e.getPartNumber();
         }
     }

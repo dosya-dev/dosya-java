@@ -136,7 +136,10 @@ public final class UploadResource {
      *         ({@code details.current_version}), {@code hash_mismatch} or {@code folder_locked}
      * @throws DosyaUploadException when a part keeps failing (carries {@code sessionId} and
      *         {@code partNumber}; pass the session id to {@link #resume}), or when an attempt's
-     *         outcome is unknown and repeating it could store the file twice
+     *         outcome is unknown and repeating it could store the file twice. Check
+     *         {@link DosyaUploadException#isResumable()} first: it is {@code false} for a
+     *         single-request upload (files up to 50 MiB), which cannot be resumed; upload the
+     *         file again instead.
      */
     public @NotNull UploadResult file(@NotNull UploadParams params) {
         long size = params.getFileSize();
@@ -174,9 +177,12 @@ public final class UploadResource {
      * Continues a multipart session: re-sends only the parts the server lacks, then completes.
      * {@code source} must be the same bytes (its size must equal the session's). A session
      * with no parts yet gets its first part alone. Single-request sessions (files up to
-     * 50 MiB) cannot be resumed; start a new upload.
+     * 50 MiB) cannot be resumed: the server retires one as soon as its PUT fails, so upload the
+     * file again with {@link #file}. A {@link DosyaUploadException} says which case applies
+     * through {@link DosyaUploadException#isResumable()}.
      *
      * @throws DosyaUploadException when the session is complete or not multipart
+     *         ({@code isResumable()} is {@code false})
      * @throws IllegalArgumentException when the source size differs from the session's
      * @since 0.3.0
      */
@@ -186,13 +192,15 @@ public final class UploadResource {
         UploadStatusResponse st = status(sessionId);
         if ("complete".equals(st.getStatus())) {
             throw new DosyaUploadException(
-                    "Upload session is already complete; the file exists but the session does not report its id", sessionId);
+                    "Upload session is already complete; the file exists but the session does not report its id",
+                    sessionId, null, null, false);
         }
         Integer partSize = st.getPartSize();
         Integer totalParts = st.getTotalParts();
         // Gate on the session shape, not hasMultipart: that only says a part has landed.
         if (partSize == null || partSize <= 0 || totalParts == null || totalParts <= 0) {
-            throw new DosyaUploadException("Cannot resume a single-request upload session; start a new upload", sessionId);
+            throw new DosyaUploadException("Cannot resume a single-request upload session (files up to 50 MiB); "
+                    + "upload the file again with upload().file()", sessionId, null, null, false);
         }
         if (source.getSize() != st.getSizeBytes()) {
             throw new IllegalArgumentException("body is " + source.getSize() + " bytes but upload session "
@@ -522,7 +530,7 @@ public final class UploadResource {
             if (sha256 == null && params.isComputeSha256()) sha256 = sha256Hex(source);
         } catch (IOException | IllegalArgumentException e) {
             throw new DosyaUploadException(e.getMessage() != null ? e.getMessage() : e.toString(),
-                    session.getSessionId(), null, e);
+                    session.getSessionId(), null, e, false);
         }
 
         for (int attempt = 0; ; attempt++) {
@@ -576,13 +584,13 @@ public final class UploadResource {
             try {
                 return BodyPublishers.ofFile(source.getPath());
             } catch (FileNotFoundException e) {
-                throw new DosyaUploadException("File not found: " + source.getPath(), sessionId, null, e);
+                throw new DosyaUploadException("File not found: " + source.getPath(), sessionId, null, e, false);
             }
         }
         try {
             return BodyPublishers.ofByteArray(source.read(0, (int) source.getSize()));
         } catch (IOException e) {
-            throw new DosyaUploadException("Failed to read the upload body: " + e.getMessage(), sessionId, null, e);
+            throw new DosyaUploadException("Failed to read the upload body: " + e.getMessage(), sessionId, null, e, false);
         }
     }
 
@@ -793,7 +801,7 @@ public final class UploadResource {
                         && ((DosyaApiException) err).getErrorMessage() != null
                         && ALREADY_COMPLETE.matcher(((DosyaApiException) err).getErrorMessage()).find()) {
                     throw new DosyaUploadException("The upload completed on an earlier attempt whose response was lost; "
-                            + "the file exists but its id is unknown", sessionId, null, err);
+                            + "the file exists but its id is unknown", sessionId, null, err, false);
                 }
                 Long delay = retryDelay(err, attempt);
                 if (delay == null) throw err;
@@ -821,17 +829,17 @@ public final class UploadResource {
                 st = status(sessionId);
             } catch (DosyaException e) {
                 throw new DosyaUploadException("Upload failed and its outcome could not be confirmed; "
-                        + "not retrying to avoid storing the file twice", sessionId, null, cause);
+                        + "not retrying to avoid storing the file twice", sessionId, null, cause, forComplete);
             }
             if ("complete".equals(st.getStatus())) {
                 throw new DosyaUploadException("The upload completed but its response was lost; "
-                        + "the file exists but its id is unknown", sessionId, null, cause);
+                        + "the file exists but its id is unknown", sessionId, null, cause, false);
             }
             if (!"uploading".equals(st.getStatus())) return st;
             if (i >= SETTLE_POLLS) {
                 if (forComplete) return st;
                 throw new DosyaUploadException("The server is still processing an earlier attempt; "
-                        + "not retrying to avoid storing the file twice", sessionId, null, cause);
+                        + "not retrying to avoid storing the file twice", sessionId, null, cause, false);
             }
             // Backoff from the client's retry settings: about 30 s in total by default.
             http.sleep(http.backoff(i));

@@ -84,15 +84,18 @@ System.out.println(share.getUrl());
 
 ## Authentication
 
-Every request carries an API key (`dos_...`). Create one in the web app under **Settings > API keys**.
+Every request carries an API key (`dos_...`). Create one in the web app: open the account menu, select **Profile**, then **API keys** ([app.dosya.dev/profile/api](https://app.dosya.dev/profile/api)). Make sure its protocols include **REST API**.
+
+The key's permission sets what it can call. The web app labels are in brackets.
 
 | Scope | Can call |
 |---|---|
-| `read` | GET endpoints, downloads, archive downloads |
-| `upload` | Upload endpoints and `folders().create` only |
+| `read` (Read-only) | GET endpoints, downloads, archive downloads |
+| `upload` (Upload only) | Upload endpoints and `folders().create` only. It cannot list or download, and it refuses an upload that would replace an existing file |
+| `backup` (Backup) | Everything `read` and `upload` can, plus uploading new versions of existing files. It cannot delete, rename, move or share |
+| `full` (Full access) | Everything an API key can reach |
 
 Any scope can call `me().revokeCurrentKey()`.
-| `full` | Everything an API key can reach |
 
 A key can also be pinned to one workspace. Pinned keys are refused (403) on routes whose workspace cannot be checked up front, such as webhook management, comment writes, share bundles, remote downloads, and team or share-link changes by id.
 
@@ -140,10 +143,18 @@ client.upload().file(UploadParams.fromPath(workspaceId, Paths.get("clip.mp4"))
 - Uploading a name that already exists in the folder creates a new version of that file.
 - The stored MIME type is derived from the file extension.
 
-Resume after a crash with the session id from `DosyaUploadException.getSessionId()`:
+Resume a multipart upload (files over 50 MiB) after a failure with the session id from `DosyaUploadException.getSessionId()`. Only resume when `isResumable()` is `true`. A file of 50 MiB or less goes up in one request, and the server closes that session as soon as the request fails, so `isResumable()` is `false`: upload the file again with `upload().file()`.
 
 ```java
-client.upload().resume(sessionId, UploadSource.ofPath(Paths.get("clip.mp4")));
+try {
+    client.upload().file(UploadParams.fromPath(workspaceId, Paths.get("clip.mp4")));
+} catch (DosyaUploadException e) {
+    if (e.isResumable()) {
+        client.upload().resume(e.getSessionId(), UploadSource.ofPath(Paths.get("clip.mp4")));
+    } else {
+        client.upload().file(UploadParams.fromPath(workspaceId, Paths.get("clip.mp4")));
+    }
+}
 ```
 
 Many small files in few requests:
@@ -249,7 +260,8 @@ try {
 } catch (DosyaNetworkException e) {
     e.getCause();
 } catch (DosyaUploadException e) {
-    e.getSessionId();          // pass to upload().resume()
+    e.getSessionId();          // pass to upload().resume() when isResumable() is true
+    e.isResumable();           // false for single-request uploads (50 MiB or less): upload again
     e.getPartNumber();
 }
 ```

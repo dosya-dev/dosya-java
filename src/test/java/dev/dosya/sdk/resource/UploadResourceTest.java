@@ -245,6 +245,7 @@ class UploadResourceTest extends ApiTestSupport {
         DosyaUploadException e = catchThrowableOfType(() -> upload().file(UploadParams.of("ws_1", "a.txt",
                 UploadSource.ofStream(new ByteArrayInputStream(new byte[] {1, 2}), 6))), DosyaUploadException.class);
         assertThat(e.getMessage()).contains("ended after 2 bytes");
+        assertThat(e.isResumable()).isFalse();
         assertThat(router.keys()).filteredOn(k -> k.startsWith("PUT")).hasSize(1);
     }
 
@@ -310,6 +311,8 @@ class UploadResourceTest extends ApiTestSupport {
                 () -> retrying().file(UploadParams.fromBytes("ws_1", "a.txt", bytes(5))), DosyaUploadException.class);
 
         assertThat(e.getMessage()).contains("could not be confirmed");
+        // A single-request session is retired once its PUT fails: resume cannot continue it.
+        assertThat(e.isResumable()).isFalse();
         assertThat(router.keys()).filteredOn("POST /api/upload/init"::equals).hasSize(1);
     }
 
@@ -324,6 +327,7 @@ class UploadResourceTest extends ApiTestSupport {
 
         assertThat(e.getSessionId()).isEqualTo("upl_1");
         assertThat(e.getMessage()).contains("id is unknown");
+        assertThat(e.isResumable()).isFalse();
         assertThat(router.keys()).filteredOn("POST /api/upload/init"::equals).hasSize(1);
         assertThat(router.keys()).filteredOn("PUT /api/upload/upl_1"::equals).hasSize(1);
     }
@@ -442,6 +446,7 @@ class UploadResourceTest extends ApiTestSupport {
                 .containsExactly("1", "2", "2", "3");
         assertThat(e.getPartNumber()).isEqualTo(3);
         assertThat(e.getSessionId()).isEqualTo("upl_m");
+        assertThat(e.isResumable()).isTrue();
         assertThat(((DosyaApiException) e.getCause()).getStatus()).isEqualTo(413);
         assertThat(router.keys()).noneMatch(k -> k.endsWith("/complete"));
     }
@@ -639,6 +644,13 @@ class UploadResourceTest extends ApiTestSupport {
     }
 
     @Test
+    void anUploadExceptionIsResumableUnlessToldOtherwise() {
+        assertThat(new DosyaUploadException("x", "upl_1").isResumable()).isTrue();
+        assertThat(new DosyaUploadException("x", "upl_1", 2, null).isResumable()).isTrue();
+        assertThat(new DosyaUploadException("x", "upl_1", null, null, false).isResumable()).isFalse();
+    }
+
+    @Test
     void resumeRefusesAWrongSizeAndSingleRequestSessions() {
         router.route("GET /api/upload/upl_m/status",
                 statusReply("upl_m", "failed", 10, 4, 3, "[]", false, 0),
@@ -648,10 +660,14 @@ class UploadResourceTest extends ApiTestSupport {
 
         assertThat(catchThrowable(() -> up.resume("upl_m", UploadSource.ofBytes(bytes(9)))))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("expects 10");
-        assertThat(catchThrowable(() -> up.resume("upl_m", UploadSource.ofBytes(bytes(10)))))
-                .isInstanceOf(DosyaUploadException.class).hasMessageContaining("single-request");
-        assertThat(catchThrowable(() -> up.resume("upl_m", UploadSource.ofBytes(bytes(10)))))
-                .isInstanceOf(DosyaUploadException.class).hasMessageContaining("already complete");
+        DosyaUploadException single = catchThrowableOfType(
+                () -> up.resume("upl_m", UploadSource.ofBytes(bytes(10))), DosyaUploadException.class);
+        assertThat(single).hasMessageContaining("single-request").hasMessageContaining("upload the file again");
+        assertThat(single.isResumable()).isFalse();
+        DosyaUploadException done = catchThrowableOfType(
+                () -> up.resume("upl_m", UploadSource.ofBytes(bytes(10))), DosyaUploadException.class);
+        assertThat(done).hasMessageContaining("already complete");
+        assertThat(done.isResumable()).isFalse();
         assertThat(router.keys()).allMatch(k -> k.startsWith("GET "));
     }
 

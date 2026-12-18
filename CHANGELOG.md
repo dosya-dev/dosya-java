@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `DosyaUploadException.isResumable()`. It is `false` when the session cannot be continued with `upload().resume()`: a failed single-request upload (files of 50 MiB or less, whose session the server closes as soon as the request fails) or a session that already completed. Upload the file again in that case. Multipart failures stay resumable. Existing constructors default to resumable, and a new constructor takes the flag.
+
+### Fixed
+
+- A failed upload of a file of 50 MiB or less no longer looks resumable. Its exception carried a session id that `resume()` then refused with "Cannot resume a single-request upload session". That refusal now says to upload the file again.
+- README: API keys are created under **Profile > API keys**, not Settings, and the scope table lists the `backup` permission.
+
 ## [0.3.0] - 2026-12-11
 
 Brings the SDK in line with the current dosya.dev API. Several 0.2.1 methods did not work against the API at all; they are fixed here, some with new signatures.
